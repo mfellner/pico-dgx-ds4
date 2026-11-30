@@ -10,6 +10,7 @@ fn usage() -> ! {
   dsfront serve [options]                             the OpenAI- and Anthropic-compatible server
       --listen ADDR             127.0.0.1:18890; repeat it for more (loopback or specific addresses;
                                 never 0.0.0.0 or ::)
+      --metrics-port PORT       optional metrics-only listener on 127.0.0.1
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
       --model-name NAME         deepseek-v4.1-flash-uncensored
@@ -89,7 +90,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn serve(args: &[String]) {
-    use dsfront::server::{router, App, ServerConfig};
+    use dsfront::server::{metrics_router, router, App, ServerConfig};
     let mut listen: Vec<std::net::SocketAddr> = opts(args, "--listen")
         .iter()
         .map(|v| {
@@ -108,6 +109,7 @@ fn serve(args: &[String]) {
             std::process::exit(2);
         }
     }
+    let metrics_port = parse_opt(args, "--metrics-port", 0u16);
     let api_key = opt(args, "--api-key-file").map(|p| {
         let k = std::fs::read_to_string(&p).unwrap_or_else(|e| {
             eprintln!("{p}: {e}");
@@ -172,6 +174,13 @@ fn serve(args: &[String]) {
                 std::process::exit(1)
             }));
         }
+        if metrics_port != 0 {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], metrics_port));
+            listeners.push(tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| {
+                eprintln!("cannot listen on {addr} for metrics: {e}");
+                std::process::exit(1)
+            }));
+        }
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let gate = app.gate.clone();
         tokio::spawn(async move {
@@ -184,16 +193,21 @@ fn serve(args: &[String]) {
             gate.close(); // requests waiting at the gate are answered now, not at the hold limit
             let _ = stop_tx.send(true);
         });
-        let routes = router(app);
+        let routes = router(app.clone());
         let mut servers = tokio::task::JoinSet::new();
-        for (a, l) in listen.iter().zip(listeners) {
-            eprintln!("serving on http://{a}/v1");
+        for (idx, l) in listeners.into_iter().enumerate() {
+            let routes = if let Some(a) = listen.get(idx) {
+                eprintln!("serving on http://{a}/v1");
+                routes.clone()
+            } else {
+                eprintln!("serving metrics on http://127.0.0.1:{metrics_port}/metrics");
+                metrics_router(app.clone())
+            };
             let mut stop = stop_rx.clone();
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            // with the peer's address: the Anthropic route keeps a client's remembered tool calls to it
-            let service = routes.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let service = routes.into_make_service_with_connect_info::<std::net::SocketAddr>();
             servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, service).with_graceful_shutdown(shutdown)));
         }
         while let Some(r) = servers.join_next().await {
